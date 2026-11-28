@@ -385,6 +385,16 @@ class MainActivity : Activity() {
                 if(items!=previous||budget!=limit||delivery!=shipping){toast("Условия изменились. Повтори запрос.")}
                 else if(proposal.catalogUpdated?.let{System.currentTimeMillis()-it !in 0L..21_600_000L}==true){toast("Цены устарели. Повтори запрос.")}
                 else{items=proposed;currentPlan=null;rememberMessage(AssistantMessage("assistant","Приложение: пользователь подтвердил замену корзины."));tab=0;update()}
+            }.apply{
+                if(s.unknown>0&&proposed.any{it.need>0&&!it.checked})setNeutralButton("Применить и найти цены"){_,_->
+                    if(items!=previous||budget!=limit||delivery!=shipping){toast("Условия изменились. Повтори запрос.")}
+                    else if(proposal.catalogUpdated?.let{System.currentTimeMillis()-it !in 0L..21_600_000L}==true){toast("Цены устарели. Повтори запрос.")}
+                    else{
+                        items=proposed;currentPlan=null
+                        rememberMessage(AssistantMessage("assistant","Приложение: пользователь подтвердил замену корзины и подбор цен."))
+                        tab=0;update();batchQuote()
+                    }
+                }
             }.show()
     }
     private fun showFamilyWeek(meals:List<WeekMeal>,proposal:Boolean,onDone:()->Unit){
@@ -616,7 +626,7 @@ class MainActivity : Activity() {
             "Вставить список" to {importDialog("")},
             "Подобрать товары" to {chooseFromCatalog()},
             "Обновить каталог" to {syncCatalog()},
-            "Поиск по категориям" to {batchQuote()},
+            "Быстрый подбор товаров" to {batchQuote()},
             "Открывать товары по очереди" to {startGuided()},
             "Бюджет и доставка" to {budgetDialog()},
             "Поделиться списком" to {share()},
@@ -677,6 +687,16 @@ class MainActivity : Activity() {
         }
         if(saved)addButton(c,"Удалить рецепт"){dishStore.write(dishStore.read().filterNot{it.recipe==r});render()}
         else addButton(c,"Сохранить рецепт"){dishStore.write((dishStore.read().filterNot{it.recipe==r}+d).takeLast(60));draftDishes=draftDishes.filterNot{it.recipe==r};render()}
+        addButton(c,"Подобрать в Пятёрочке"){
+            AlertDialog.Builder(this).setTitle("Добавить ингредиенты в список?")
+                .setMessage("Добавим ингредиенты на "+r.servings+" порц. и откроем подбор цен. В магазине ничего не добавится.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Добавить и подобрать"){_,_->
+                    try{
+                        items=merge(items,r.ingredients.map{Ingredient(it.name,it.amount,it.unit)},1,1)
+                        currentPlan=null;tab=0;update();batchQuote()
+                    }catch(e:Exception){toast(e.message?:"Не удалось добавить ингредиенты")}
+                }.show()
+        }
         addButton(c,"Подобрать продукты через ChatGPT"){
             tab=3;promptDraft="Подбери товары для блюда "+r.name+" на "+r.servings+" порций: "+r.ingredients.joinToString(", "){it.name+" "+it.amount+" "+it.unit}+". Проверь цены и предложи добавление к текущей корзине.";render()
         }
@@ -874,6 +894,7 @@ class MainActivity : Activity() {
     private fun batchQuote(){
         val arr=JSONArray()
         for(i in items.filter{it.need>0&&!it.checked})arr.put(JSONObject().put("key",key(i.name,i.unit)).put("name",i.name).put("unit",i.unit).put("amount",i.need))
+        if(arr.length()==0){toast("Нет ингредиентов для подбора");return}
         if(arr.length()>100){toast("Максимум 100 позиций за один подбор");return}
         val other=items.filter{it.checked}.sumOf{it.cost?:0L}
         startActivityForResult(Intent(this,BatchQuoteActivity::class.java).putExtra("needs",arr.toString()).putExtra("budget",budget).putExtra("delivery",delivery).putExtra("other",other),703)

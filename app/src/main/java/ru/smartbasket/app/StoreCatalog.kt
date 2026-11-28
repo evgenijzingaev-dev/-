@@ -21,12 +21,15 @@ fun storeCategory(name:String):String{
             n.contains("сыр")->"syr--251C51985"
             n.contains("сахар")->"sakhar-sol-spetsii--251C52957"
             listOf("рис","гречка","макарон").any{n.contains(it)}->"makarony-krupy--251C52952"
-            listOf("помидор","картоф","лук","морков","шампиньон").any{n.contains(it)}->"ovoshchi-zelen-griby--251C51628"
+            listOf("помидор","томат","картоф","лук","морков","шампиньон").any{n.contains(it)}->"ovoshchi-zelen-griby--251C51628"
             else->""
         }
         return "https://5ka.ru/catalog/"+if(slug.isEmpty())"" else "$slug/"
     }
-val catalogScript = """
+val catalogScript = storeCardsScript(false, false)
+internal val quickStoreCardsScript = storeCardsScript(true, true)
+
+private fun storeCardsScript(firstPage: Boolean, photo: Boolean) = """
             (function(){
               if(location.protocol!=='https:'||!['5ka.ru','www.5ka.ru'].includes(location.hostname)||!(location.pathname.startsWith("/catalog/")||location.pathname.startsWith("/product/")))return '[]';
               var found=[], seen=new Set();
@@ -34,7 +37,7 @@ val catalogScript = """
                 var u=new URL(a.href,location.href);
                 if(u.origin!==location.origin||!u.pathname.startsWith('/product/')||seen.has(u.pathname)||a.getClientRects().length===0)continue;
                 var rect=a.getBoundingClientRect();
-                if(rect.bottom < -window.innerHeight || rect.top > window.innerHeight*2)continue;
+                if(!${firstPage} && (rect.bottom < -window.innerHeight || rect.top > window.innerHeight*2))continue;
                 var t=(a.innerText||'').trim();
                 if(!/цена/i.test(t)||!t.includes('₽')){
                   var p=a.parentElement;
@@ -45,18 +48,31 @@ val catalogScript = """
                   }
                 }
                 if(!/цена/i.test(t)||!t.includes('₽')||t.length>1000)continue;
-                seen.add(u.pathname);found.push({url:u.origin+u.pathname,text:t});
+                var thumbnail=${photo} ? (a.querySelector('img')?.currentSrc || a.querySelector('img')?.getAttribute('src') || '') : '';
+                seen.add(u.pathname);found.push({url:u.origin+u.pathname,text:t,image:thumbnail});
+                if(${firstPage} && found.length>=48)break;
               }
               return JSON.stringify(found);
             })()
         """.trimIndent()
-data class VisibleOffer(val url:String,val offer:StoreOffer)
+data class VisibleOffer(val url:String,val offer:StoreOffer,val image:String="")
 fun visibleOffers(raw:String,ingredient:String,unit:String,need:Long):List<VisibleOffer> = try {
     val a=JSONArray(JSONTokener(raw).nextValue() as String)
     (0 until a.length()).mapNotNull{n->
         val o=a.getJSONObject(n)
         val url=o.getString("url")
         if(!storeProductUrl(Uri.parse(url)))null
-        else parseStoreOffer(o.getString("text"),unit)?.takeIf{offerMatches(ingredient,it.description)}?.let{VisibleOffer(url,it)}
+        else parseStoreOffer(o.getString("text"),unit)?.takeIf{offerMatches(ingredient,it.description)}?.let{VisibleOffer(url,it,o.optString("image"))}
     }.filter{!it.offer.conditional}.sortedBy{it.offer.total(need)}
 }catch(_:Exception){emptyList()}
+
+/** Prefer the ingredient's shelf; never open the whole catalog as a search fallback. */
+internal fun quickStoreCategory(name: String): String? {
+    val n = normalized(name)
+    return when {
+        n.split(' ').any { it.startsWith("помидор") || it.startsWith("томат") } ->
+            "https://5ka.ru/catalog/pomidory--251C51633/"
+        n.startsWith("сливки") -> "https://5ka.ru/catalog/moloko-slivki--251C51941/"
+        else -> storeCategory(name).takeUnless { it == "https://5ka.ru/catalog/" }
+    }
+}

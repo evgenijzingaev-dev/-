@@ -16,7 +16,7 @@ import org.json.JSONObject
 
 class BatchQuoteActivity:Activity(){
     private data class Need(val key:String,val name:String,val unit:String,val amount:Long)
-    private data class Quote(val need:Need,val found:VisibleOffer?)
+    private data class Quote(val need:Need,val offers:List<VisibleOffer>,val missing:String="")
     private lateinit var web:WebView
     private lateinit var status:TextView
     private lateinit var start:Button
@@ -27,13 +27,13 @@ class BatchQuoteActivity:Activity(){
     private var index=0
     private var running=false
     private var generation=0
-    private var best:VisibleOffer?=null
-    private var incomplete=0
-    private var stableSince=0L
-    private var lastState=""
-    private var pendingRead:Runnable?=null
     private var expected=""
     private var reading=false
+    private var lastOffers=emptyList<VisibleOffer>()
+    private var firstMatchAt=0L
+    private var deadline=0L
+    private var catalogReady=false
+    private val addressHint="Выбери адрес доставки на сайте, затем нажми «Подобрать товары». Цены и наличие окончательно проверяются в магазине."
     private fun dp(n:Int)=(n*resources.displayMetrics.density+.5f).toInt()
     override fun onCreate(state:Bundle?){
         super.onCreate(state)
@@ -47,11 +47,11 @@ class BatchQuoteActivity:Activity(){
         }catch(_:Exception){finish();return}
         if(needs.isEmpty()){finish();return}
         val layout=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(244,247,244))}
-        status=TextView(this).apply{setPadding(dp(12),dp(10),dp(12),dp(10));textSize=16f;text="Войди на сайте при необходимости, выбери адрес доставки. Затем запусти подбор. Товары пока не добавляются."}
+        status=TextView(this).apply{setPadding(dp(12),dp(10),dp(12),dp(10));textSize=16f;text=addressHint}
         layout.addView(status)
         val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
-        start=Button(this).apply{text="Подобрать все цены";isAllCaps=false;setOnClickListener{if(!running){running=true;isEnabled=false;index=0;incomplete=0;quotes.clear();next()}}}
-        skip=Button(this).apply{text="Пропустить";isAllCaps=false;isEnabled=false;setOnClickListener{if(running)complete(null)}}
+        start=Button(this).apply{text="Подобрать товары";isAllCaps=false;setOnClickListener{if(!running&&!reading)begin()}}
+        skip=Button(this).apply{text="Остановить";isAllCaps=false;isEnabled=false;setOnClickListener{if(running)halt("Подбор остановлен.")}}
         row.addView(start,LinearLayout.LayoutParams(0,dp(54),2f))
         row.addView(skip,LinearLayout.LayoutParams(0,dp(54),1f))
         layout.addView(row)
@@ -69,105 +69,184 @@ class BatchQuoteActivity:Activity(){
             }
             override fun onPageFinished(view:WebView,url:String){
                 CookieManager.getInstance().flush()
-                if(running&&sameCategory(url,expected)&&!reading)queueRead(generation,1800)
+                if(samePage(url,ROOT))catalogReady=true
             }
-            override fun onReceivedSslError(view:WebView,handler:SslErrorHandler,error:SslError){handler.cancel();status.text="Ошибка защищённого соединения. Не продолжай вход."}
+            override fun onReceivedHttpError(view:WebView,request:WebResourceRequest,errorResponse:WebResourceResponse){
+                if(request.isForMainFrame&&errorResponse.statusCode in listOf(403,429))halt("Витрина ограничила доступ. Подбор остановлен.")
+            }
+            override fun onReceivedSslError(view:WebView,handler:SslErrorHandler,error:SslError){
+                handler.cancel();halt("Ошибка защищённого соединения. Не продолжай вход.")
+            }
         }
         layout.addView(web,LinearLayout.LayoutParams(-1,0,1f))
         setContentView(layout)
         web.loadUrl("https://5ka.ru/catalog/")
     }
-    private fun sameCategory(a:String,b:String):Boolean{
+
+    private companion object {
+        const val ROOT="https://5ka.ru/catalog/"
+        const val SHELF_WAIT=12_000L
+        const val BATCH_WAIT=65_000L
+    }
+    private fun samePage(a:String,b:String):Boolean {
         val x=Uri.parse(a);val y=Uri.parse(b)
-        return officialStoreUrl(x)&&x.host in listOf("5ka.ru","www.5ka.ru")&&x.path.orEmpty().trimEnd('/')==y.path.orEmpty().trimEnd('/')
+        return officialStoreUrl(x)&&x.host in listOf("5ka.ru","www.5ka.ru")&&
+            x.path.orEmpty().trimEnd('/')==y.path.orEmpty().trimEnd('/')&&x.encodedQuery==null
     }
-    private fun next(){
-        generation++
-        handler.removeCallbacksAndMessages(null)
-        reading=false;pendingRead=null
-        if(index>=needs.size){running=false;skip.isEnabled=false;review();return}
-        val n=needs[index];best=null;stableSince=0L;lastState="";expected=storeCategory(n.name)
-        status.text="Подбор "+(index+1)+"/"+needs.size+" · "+n.name+" · нужно "+n.amount+" "+n.unit
-        skip.isEnabled=true
-        val g=generation
-        web.loadUrl(expected)
-        handler.postDelayed({if(running&&generation==g){incomplete++;complete(best)}},120000)
-        queueRead(g,4000)
-    }
-    private fun queueRead(g:Int,delay:Long){
-        pendingRead?.let{handler.removeCallbacks(it)}
-        val task=Runnable{pendingRead=null;if(running&&generation==g)read(g)}
-        pendingRead=task;handler.postDelayed(task,delay)
-    }
-    private fun read(g:Int){
-        if(reading||!running||generation!=g)return
-        if(!sameCategory(web.url.orEmpty(),expected)){queueRead(g,2500);return}
+    private fun begin(){
+        if(!catalogReady||!samePage(web.url.orEmpty(),ROOT)){
+            status.text="Открой каталог и выбери адрес доставки. Если сайт показывает проверку, сначала пройди её на витрине."
+            return
+        }
         reading=true
-        val n=needs[index]
-        web.evaluateJavascript(catalogScript){raw->
-            if(!running||generation!=g||isFinishing||isDestroyed)return@evaluateJavascript
+        val g=generation
+        web.evaluateJavascript(pageGate){raw->
+            if(g!=generation||isFinishing||isDestroyed)return@evaluateJavascript
             reading=false
-            if(!sameCategory(web.url.orEmpty(),expected)){queueRead(g,2500);return@evaluateJavascript}
-            val match=visibleOffers(raw,n.name,n.unit,n.amount).firstOrNull()
-            val old=best
-            if(match!=null&&(old==null||(!match.offer.conditional&&old.offer.conditional)||(match.offer.conditional==old.offer.conditional&&match.offer.total(n.amount)<old.offer.total(n.amount))))best=match
-            reading=true
-            web.evaluateJavascript(pageProgressScript){stateRaw->
-                if(!running||generation!=g||isFinishing||isDestroyed)return@evaluateJavascript
-                reading=false
-                val state=try{JSONObject(org.json.JSONTokener(stateRaw).nextValue() as String)}catch(_:Exception){null}
-                if(state==null||!sameCategory(web.url.orEmpty(),expected)){queueRead(g,3000);return@evaluateJavascript}
-                val signature=state.optString("signature")
-                val now=android.os.SystemClock.elapsedRealtime()
-                if(signature!=lastState||state.optBoolean("loading")||!state.optBoolean("bottom")||state.optBoolean("more")){
-                    lastState=signature;stableSince=now
-                }else if(stableSince==0L)stableSince=now
-                if(state.optBoolean("bottom")&&!state.optBoolean("more")&&!state.optBoolean("loading")&&now-stableSince>=10000L){complete(best);return@evaluateJavascript}
-                status.text="Подбор "+(index+1)+"/"+needs.size+" · "+n.name+" · просмотр следующих товаров"
-                queueRead(g,2500)
+            when {
+                raw=="\"blocked\"" -> halt("Сайт запросил проверку. Автоматический подбор остановлен.")
+                raw=="\"address\"" -> status.text=addressHint
+                raw=="\"ready\"" && samePage(web.url.orEmpty(),ROOT) -> {
+                    running=true;start.isEnabled=false;skip.isEnabled=true;index=0;quotes.clear()
+                    deadline=android.os.SystemClock.elapsedRealtime()+BATCH_WAIT
+                    next()
+                }
+                else -> status.text=addressHint
             }
         }
     }
-    private fun complete(v:VisibleOffer?){
-        if(!running||index>=needs.size)return
-        quotes.add(Quote(needs[index],v));index++;next()
+    private fun halt(message:String){
+        running=false;generation++;handler.removeCallbacksAndMessages(null);reading=false
+        start.isEnabled=true;skip.isEnabled=false;status.text=message+" Корзина не изменена."
+    }
+    private fun next(){
+        generation++;handler.removeCallbacksAndMessages(null);reading=false
+        var target:String?=null
+        while(index<needs.size&&target==null){
+            val n=needs[index]
+            val timedOut=android.os.SystemClock.elapsedRealtime()>=deadline
+            target=if(timedOut)null else quickStoreCategory(n.name)
+            if(target==null){quotes.add(Quote(n,emptyList(),if(timedOut)"истекло время быстрого подбора" else "нет подходящего раздела; найди на сайте вручную"));index++}
+        }
+        if(index>=needs.size){running=false;start.isEnabled=true;skip.isEnabled=false;review();return}
+        expected=checkNotNull(target)
+        lastOffers=emptyList();firstMatchAt=0L
+        status.text="Подбор ${index+1}/${needs.size} · ${needs[index].name}"
+        val g=generation
+        if(!samePage(web.url.orEmpty(),expected))web.loadUrl(expected)
+        val end=minOf(deadline,android.os.SystemClock.elapsedRealtime()+SHELF_WAIT)
+        handler.postDelayed({if(running&&generation==g)halt("Витрина не ответила вовремя.")},(end-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)+3000L)
+        poll(g,end,900)
+    }
+    private fun poll(g:Int,end:Long,delay:Long){
+        handler.postDelayed({if(running&&generation==g)read(g,end)},delay)
+    }
+    private fun read(g:Int,end:Long){
+        if(reading||!running||generation!=g)return
+        reading=true
+        val n=needs[index]
+        // Inspect the visible site status before collecting any offer or changing pages.
+        web.evaluateJavascript(pageGate){gate->
+            if(!running||generation!=g||isFinishing||isDestroyed)return@evaluateJavascript
+            reading=false
+            val now=android.os.SystemClock.elapsedRealtime()
+            if(gate=="\"blocked\""){halt("Сайт запросил проверку. Автоматический подбор остановлен.");return@evaluateJavascript}
+            if(!samePage(web.url.orEmpty(),expected)){
+                if(now>=end)halt("Не удалось открыть нужный раздел витрины.") else poll(g,end,600)
+                return@evaluateJavascript
+            }
+            if(gate=="\"address\""){halt("На витрине не выбран адрес доставки.");return@evaluateJavascript}
+            if(gate!="\"ready\""){
+                if(now>=end)halt("Витрина не загрузилась.") else poll(g,end,600)
+                return@evaluateJavascript
+            }
+            reading=true
+            web.evaluateJavascript(quickStoreCardsScript){raw->
+                if(!running||generation!=g||isFinishing||isDestroyed)return@evaluateJavascript
+                reading=false
+                if(!samePage(web.url.orEmpty(),expected)){poll(g,end,600);return@evaluateJavascript}
+                val options=visibleOffers(raw,n.name,n.unit,n.amount).distinctBy{it.url}.take(3)
+                val sampledAt=android.os.SystemClock.elapsedRealtime()
+                if(options!=lastOffers){lastOffers=options;firstMatchAt=sampledAt}
+                if(sampledAt>=end||(options.isNotEmpty()&&sampledAt-firstMatchAt>=1200L)){
+                    quotes.add(Quote(n,options,if(options.isEmpty())"нет подходящей упаковки с ценой среди первых товаров" else ""))
+                    index++;next()
+                }else poll(g,end,650)
+            }
+        }
     }
     private fun review(){
-        val known=quotes.filter{it.found!=null}
-        val unknown=quotes.size-known.size
-        val subtotal=known.sumOf{it.found!!.offer.total(it.need.amount)}
-        val budget=intent.getLongExtra("budget",0)
+        val selected=quotes.map{it.offers.firstOrNull()}.toMutableList()
+        val limit=intent.getLongExtra("budget",0)
         val delivery=intent.getLongExtra("delivery",0)
         val other=intent.getLongExtra("other",0)
-        val lines=quotes.joinToString("\n\n"){q->
-            val f=q.found
-            if(f==null)q.need.name+": не найдено" else q.need.name+": "+f.offer.description+"\n"+f.offer.packages(q.need.amount)+" уп. = "+rub(f.offer.total(q.need.amount))
+        val wrap=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(8),dp(16),dp(12))}
+        val summary=TextView(this).apply{textSize=16f}
+        wrap.addView(summary)
+        fun updateTotal(){
+            val count=selected.count{it!=null}
+            val total=quotes.indices.sumOf{i->selected[i]?.offer?.total(quotes[i].need.amount)?:0L}+delivery+other
+            status.text="Результат подбора: $count/${quotes.size}"
+            val budgetStatus=when{
+                total>limit->"Известные расходы выше бюджета."
+                count<quotes.size->"Бюджет не подтверждён: часть цен неизвестна."
+                else->"По показанным ценам укладывается. Сверь итог и наличие в магазине."
+            }
+            summary.text="Известные расходы с доставкой: "+rub(total)+"\nБюджет: "+rub(limit)+"\n"+budgetStatus+
+                "\nСравниваем только первую выдачу. Товары в магазине не добавляются."
         }
-        status.text="Результат подбора: "+known.size+"/"+quotes.size
-        val total=subtotal+delivery+other
-        val message="Известные расходы с доставкой: "+rub(total)+"\nБюджет: "+rub(budget)+"\nНе найдено: "+unknown+"\n"+(if(total>budget)"Известные расходы выше бюджета.\n" else if(unknown>0)"Бюджет ещё не подтверждён.\n" else "Проверь реальные цены в магазине.\n")+(if(incomplete>0)"\nНе дождались полной выдачи для "+incomplete+" поз. Лучший вариант только среди загруженных товаров." else "")+"\n"+lines+"\n\nПеренос сохраняет выбранные карточки, фасовки и локальные цены. Товары в магазине не добавлены."
-        val d=AlertDialog.Builder(this).setTitle("Проверь предложенные товары").setMessage(message).setNegativeButton("Закрыть"){_,_->finish()}
-        if(known.isNotEmpty())d.setPositiveButton("Сохранить товары"){_,_->
+        for((i,q) in quotes.withIndex()){
+            wrap.addView(TextView(this).apply{text=q.need.name+" · "+q.need.amount+" "+q.need.unit;textSize=18f;setPadding(0,dp(14),0,dp(4))})
+            if(q.offers.isEmpty()){
+                wrap.addView(TextView(this).apply{text=q.missing})
+                continue
+            }
+            val selectedViews=mutableListOf<RadioButton>()
+            for((rank,option) in q.offers.withIndex()){
+                val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=android.view.Gravity.CENTER_VERTICAL}
+                if(option.image.isNotBlank()){
+                    val image=ImageView(this).apply{scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription="Фото товара"}
+                    row.addView(image,LinearLayout.LayoutParams(dp(62),dp(62)))
+                    loadCatalogThumbnail(image,option.image)
+                }
+                val offer=option.offer
+                val info=RadioButton(this).apply{
+                    text=offer.description+"\n"+offer.packages(q.need.amount)+" уп. = "+rub(offer.total(q.need.amount))+
+                        if(rank==0)"\nДешевле остальных найденных вариантов" else "\nДругой вариант упаковки"
+                    isChecked=rank==0
+                }
+                selectedViews.add(info)
+                info.setOnClickListener{
+                    selected[i]=option
+                    selectedViews.forEach{it.isChecked=it===info}
+                    updateTotal()
+                }
+                row.addView(info,LinearLayout.LayoutParams(0,-2,1f));wrap.addView(row)
+            }
+        }
+        updateTotal()
+        val d=AlertDialog.Builder(this).setTitle("Товары из Пятёрочки")
+            .setView(ScrollView(this).apply{addView(wrap)})
+            .setNegativeButton("Закрыть"){_,_->finish()}
+        if(selected.any{it!=null})d.setPositiveButton("Сохранить товары"){_,_->
             val a=JSONArray()
-            for(q in quotes){val f=q.found;a.put(JSONObject().put("key",q.need.key).put("pack",f?.offer?.pack?:0L).put("price",f?.offer?.price?:-1L).put("url",f?.url.orEmpty()).put("title",f?.offer?.description.orEmpty()))}
+            quotes.forEachIndexed{i,q->
+                val f=selected[i]
+                a.put(JSONObject().put("key",q.need.key).put("pack",f?.offer?.pack?:0L).put("price",f?.offer?.price?:-1L)
+                    .put("url",f?.url.orEmpty()).put("title",f?.offer?.description.orEmpty()))
+            }
             setResult(RESULT_OK,Intent().putExtra("quotes",a.toString()));finish()
         }
         d.show()
     }
-    private val pageProgressScript="""
+    private val pageGate="""
         (function(){
-          if(location.protocol!=='https:'||!['5ka.ru','www.5ka.ru'].includes(location.hostname)||!location.pathname.startsWith('/catalog/'))return '{}';
-          const root=document.scrollingElement||document.documentElement;
-          const cards=[...document.querySelectorAll('a[href*="/product/"]')];
-          const more=[...document.querySelectorAll('button,[role="button"]')].filter(b=>b.getClientRects().length>0&&!b.disabled&&/^(показать ещё|показать еще|загрузить ещё|загрузить еще|ещё товары|еще товары)$/i.test((b.innerText||'').trim()));
-          const loading=[...document.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].some(x=>x.getClientRects().length>0);
-          const bottom=root.scrollTop+root.clientHeight>=root.scrollHeight-20;
-          const signature=cards.length+'|'+root.scrollHeight+'|'+((cards.length?cards[cards.length-1].href:''));
-          if(!loading){
-            if(more.length===1)more[0].click();
-            else if(!bottom)window.scrollBy(0,Math.max(300,window.innerHeight*0.8));
-          }
-          return JSON.stringify({signature,bottom,more:more.length>0,loading});
+          if(location.protocol!=='https:'||!['5ka.ru','www.5ka.ru'].includes(location.hostname))return 'pending';
+          const body=(document.body?.innerText||'');
+          if(document.getElementById('captcha_root')||/пройдите проверку, чтобы получить доступ|разверните картинку горизонтально/i.test(body.slice(0,4000)))return 'blocked';
+          if(document.readyState==='loading'||!location.pathname.startsWith('/catalog/')||!body.trim())return 'pending';
+          if(/(^|\n)\s*уточните адрес доставки\s*(\n|$)/i.test(body.slice(0,650)))return 'address';
+          return 'ready';
         })()
     """.trimIndent()
     override fun onDestroy(){running=false;generation++;handler.removeCallbacksAndMessages(null);if(::web.isInitialized){web.stopLoading();web.destroy()};super.onDestroy()}
