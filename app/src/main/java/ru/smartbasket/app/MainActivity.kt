@@ -47,6 +47,12 @@ class MainActivity : Activity() {
         while(assistantHistory.size>24)assistantHistory.removeAt(0)
         memory.saveHistory(assistantHistory)
     }
+    private data class ChatBasket(val proposal:BasketProposal,val previous:List<BasketItem>,val limit:Long,val shipping:Long)
+    private var chatBasket:ChatBasket?=null
+    private var sentPrompt:String?=null
+    private var chatError:String?=null
+    private var chatScroll:ScrollView?=null
+    private val chatCanvas=Color.rgb(246,245,238)
     private var assistantBusy=false
     private val chatConnection by lazy { ChatGptConnection(this) }
     private fun openChatGptSettings() { startActivityForResult(Intent(this, ChatGptSettingsActivity::class.java), 706) }
@@ -135,20 +141,36 @@ class MainActivity : Activity() {
     private fun render() {
         window.statusBarColor=bg;window.navigationBarColor=Color.WHITE
         window.decorView.systemUiVisibility=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        val root=vertical().apply { setBackgroundColor(bg) }
-        val top=horizontal().apply{setPadding(dp(20),dp(6),dp(12),dp(6))}
-        top.addView(label(when(tab){0->"Корзина";1->"Рецепты";2->"Магазин";else->"Умная корзина"},26f,ink,true),LinearLayout.LayoutParams(0,-2,1f))
-        val settingsButton=link("⚙"){appSettings()}
-        settingsButton.contentDescription="Настройки приложения"
-        settingsButton.textSize=26f;settingsButton.gravity=Gravity.CENTER
-        top.addView(settingsButton,LinearLayout.LayoutParams(dp(56),dp(56)))
+        val chat=tab==3
+        val canvas=if(chat) chatCanvas else bg
+        window.statusBarColor=canvas
+        window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val root=vertical().apply{setBackgroundColor(canvas);isFocusableInTouchMode=true}
+        val top=horizontal().apply{setPadding(dp(16),dp(6),dp(12),dp(6));setBackgroundColor(if(chat)Color.WHITE else bg)}
+        if(chat) {
+            top.addView(label("✦",22f,Color.WHITE,true).apply{gravity=Gravity.CENTER;background=rounded(green,15)},LinearLayout.LayoutParams(dp(42),dp(42)).apply{marginEnd=dp(10)})
+            val title=vertical()
+            title.addView(label("Умная корзина",21f,ink,true).apply{setPadding(0,0,0,0)})
+            title.addView(label("Помощник по покупкам",13f,gray).apply{setPadding(0,0,0,0)})
+            top.addView(title,LinearLayout.LayoutParams(0,-2,1f))
+            more(top,"Действия в чате",*chatActions())
+        } else {
+            top.addView(label(when(tab){0->"Корзина";1->"Рецепты";else->"Магазин"},26f,ink,true),LinearLayout.LayoutParams(0,-2,1f))
+            top.addView(link("⚙"){appSettings()}.apply{contentDescription="Настройки приложения";textSize=26f;gravity=Gravity.CENTER},LinearLayout.LayoutParams(dp(56),dp(56)))
+        }
         root.addView(top)
-        val sc=ScrollView(this).apply { isFillViewport=true;isVerticalScrollBarEnabled=false;clipToPadding=false;setPadding(dp(16),dp(4),dp(16),dp(12)) }
+        if(chat)divider(root)
+        val sc=ScrollView(this).apply {
+            isFillViewport=!chat;isVerticalScrollBarEnabled=false;clipToPadding=false
+            setPadding(dp(16),dp(if(chat)16 else 4),dp(16),dp(12))
+        }
+        chatScroll=if(chat)sc else null
         body=vertical(); sc.addView(body); root.addView(sc,LinearLayout.LayoutParams(-1,0,1f))
+        if(chat)root.addView(chatComposer())
         divider(root)
         val tabs=horizontal().apply{setBackgroundColor(Color.WHITE);setPadding(dp(6),dp(4),dp(6),dp(4))}
-        val names=listOf(3 to "Главная",1 to "Рецепты",0 to "Корзина",2 to "Магазин")
-        val symbols=listOf("⌂","≡","▣","▤")
+        val names=listOf(3 to "Чат",1 to "Рецепты",0 to "Корзина",2 to "Магазин")
+        val symbols=listOf("✦","≡","▣","▤")
         names.forEachIndexed { n,(i,title)->
             val v=vertical().apply{
                 gravity=Gravity.CENTER;isClickable=true;isFocusable=true;isSelected=tab==i;contentDescription=title
@@ -163,8 +185,17 @@ class MainActivity : Activity() {
             tabs.addView(v,LinearLayout.LayoutParams(0,-1,1f))
         }
         root.addView(tabs)
+        if(chat&&android.os.Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener{_,insets->
+            tabs.visibility=if(insets.isVisible(android.view.WindowInsets.Type.ime())) View.GONE else View.VISIBLE
+            insets
+        }
         setContentView(root)
         when(tab){ 0->basketScreen(); 1->recipeScreen(); 2->storeScreen(); else->homeScreen() }
+        if(chat){
+            root.requestFocus()
+            if(assistantHistory.isNotEmpty()||sentPrompt!=null||chatError!=null)
+                sc.post{if(chatScroll===sc)sc.scrollTo(0,body.height)}
+        }
     }
     private fun plainChatText(raw: String): String = raw.lineSequence().mapNotNull { line ->
         val trimmed = line.trim()
@@ -178,55 +209,75 @@ class MainActivity : Activity() {
         else text
     }.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
 
-    private fun showChatMessage(parent: LinearLayout, message: AssistantMessage, latest: Boolean) {
-        val assistant = message.role == "assistant"
-        val text = if (assistant) plainChatText(message.text) else message.text
-        val heading = if (assistant) "ChatGPT" else "Вы"
-        gap(parent, 8)
-        parent.addView(label(heading, 13f, gray, true))
-        val content = label(text, 16f)
-        val collapsed = !latest && (text.length > 160 || text.count { it == '\n' } > 2 || message.groups.isNotEmpty())
-        if (collapsed) {
-            content.maxLines = 2
-            content.ellipsize = android.text.TextUtils.TruncateAt.END
+    private fun showChatMessage(parent:LinearLayout,message:AssistantMessage,latest:Boolean){
+        val assistant=message.role=="assistant"
+        if(assistant&&message.text.startsWith("Приложение:")){
+            parent.addView(label(message.text.removePrefix("Приложение: "),13f,gray).apply{gravity=Gravity.CENTER})
+            return
         }
-        if (text.isNotBlank()) parent.addView(content)
-        val products = vertical()
-        parent.addView(products)
-        if (collapsed) {
-            var expanded = false
-            lateinit var toggle: TextView
-            toggle = link("Показать полностью") {
-                expanded = !expanded
-                content.maxLines = if (expanded) Int.MAX_VALUE else 2
-                toggle.text = if (expanded) "Свернуть" else "Показать полностью"
-                if (expanded && products.childCount == 0) showChatProducts(products, message.groups)
-                products.visibility = if (expanded) View.VISIBLE else View.GONE
+        val text=if(assistant)plainChatText(message.text)else message.text
+        if(assistant)parent.addView(label("✦  Помощник",13f,green,true))
+        if(text.isNotBlank()){
+            val bubble=label(text,16f,if(assistant)ink else Color.WHITE).apply{
+                background=rounded(if(assistant)Color.WHITE else green,19)
+                maxWidth=dp((resources.configuration.screenWidthDp-62).coerceIn(180,560))
+                setPadding(dp(14),dp(10),dp(14),dp(10));setLineSpacing(dp(2).toFloat(),1.08f)
+                setTextIsSelectable(true)
             }
-            parent.addView(toggle)
-        } else showChatProducts(products, message.groups)
+            parent.addView(bubble,LinearLayout.LayoutParams(-2,-2).apply{gravity=if(assistant)Gravity.START else Gravity.END})
+            if(!latest&&text.length>760){
+                bubble.maxLines=8
+                lateinit var toggle:TextView
+                toggle=link("Показать весь ответ"){
+                    val collapsed=bubble.maxLines==8
+                    bubble.maxLines=if(collapsed)Int.MAX_VALUE else 8
+                    toggle.text=if(collapsed)"Свернуть ответ" else "Показать весь ответ"
+                }.apply{textSize=14f}
+                parent.addView(toggle)
+            }
+        }
+        if(message.groups.isNotEmpty()){
+            val products=vertical()
+            parent.addView(products,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+            if(latest)showChatProducts(products,message.groups)
+            else{
+                lateinit var variants:TextView
+                variants=link("Показать товары"){
+                    if(products.visibility==View.GONE){
+                        if(products.childCount==0)showChatProducts(products,message.groups)
+                        products.visibility=View.VISIBLE;variants.text="Скрыть товары"
+                    }else{products.visibility=View.GONE;variants.text="Показать товары"}
+                }.apply{textSize=14f}
+                products.visibility=View.GONE;parent.addView(variants)
+            }
+        }
+        gap(parent,13)
     }
 
     private fun showChatProducts(parent: LinearLayout, groups: List<ProductGroup>) {
         for (group in groups) {
             parent.addView(label(plainChatText(group.name), 17f, ink, true))
+            if(group.options.size>1)parent.addView(label("Сравни варианты  ›",13f,gray))
             val choices = horizontal()
-            val scroll = HorizontalScrollView(this).apply { addView(choices) }
+            val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false;addView(choices) }
             parent.addView(scroll)
             for (option in group.options) {
                 val tile = vertical().apply {
-                    background = rounded(soft, 12)
+                    background = rounded(Color.WHITE, 20)
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                 }
-                choices.addView(tile, LinearLayout.LayoutParams(dp(208), -2).apply { rightMargin = dp(8) })
-                if (option.imageUrl.isNotBlank()) {
-                    val image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
-                    tile.addView(image, LinearLayout.LayoutParams(-1, dp(78)))
-                    loadCatalogThumbnail(image, option.imageUrl)
+                choices.addView(tile, LinearLayout.LayoutParams(dp(204), -2).apply { marginEnd = dp(9);bottomMargin=dp(14) })
+                val photo=android.widget.FrameLayout(this).apply{background=rounded(chatCanvas,15)}
+                photo.addView(label(if(option.imageUrl.isBlank())"Нет фото" else "Фото товара",13f,gray).apply{gravity=Gravity.CENTER},android.widget.FrameLayout.LayoutParams(-1,-1))
+                if(option.imageUrl.isNotBlank()){
+                    val image=ImageView(this).apply{scaleType=ImageView.ScaleType.FIT_CENTER;setPadding(dp(5),dp(5),dp(5),dp(5));contentDescription="Фото товара"}
+                    photo.addView(image,android.widget.FrameLayout.LayoutParams(-1,-1))
+                    loadCatalogThumbnail(image,option.imageUrl)
                 }
+                tile.addView(photo,LinearLayout.LayoutParams(-1,dp(122)))
                 tile.addView(label(plainChatText(option.title), 16f, ink, true))
                 if (option.pack.isNotBlank()) tile.addView(label(plainChatText(option.pack), 14f, gray))
-                tile.addView(label("Цена на момент ответа: " + option.price.ifBlank { "нет данных" }, 14f, ink))
+                tile.addView(label(option.price.ifBlank { "Нет цены" }, 20f, green, true))
                 if (option.comment.isNotBlank()) tile.addView(label(plainChatText(option.comment), 14f, gray))
                 if (validTransferUrl(option.url)) tile.addView(link("Открыть товар") {
                     try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(option.url))) }
@@ -236,86 +287,134 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun homeScreen() {
-        val hero=card(body)
-        hero.addView(label("ChatGPT · умная корзина",24f,ink,true))
-        hero.addView(label("Меню, покупки и питание. Запрос и нужные для ответа данные корзины и каталога передаются OpenAI.",14f,gray))
-        val recent = assistantHistory.takeLast(12)
-        recent.forEachIndexed { index, message ->
-            showChatMessage(hero, message, index == recent.lastIndex)
+    private fun chatComposer():LinearLayout {
+        val panel=vertical().apply{setBackgroundColor(Color.WHITE);setPadding(dp(12),dp(8),dp(12),dp(6))}
+        val row=horizontal()
+        val entry=EditText(this).apply{
+            setText(promptDraft);hint="Что хочешь приготовить?"
+            textSize=16f;minHeight=dp(48);maxLines=4
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            filters=arrayOf(android.text.InputFilter.LengthFilter(4000))
+            setPadding(dp(13),dp(9),dp(13),dp(9));background=rounded(chatCanvas,18)
+            isEnabled=!assistantBusy
         }
-        if(draftDishes.isNotEmpty()){
-            hero.addView(link("Созданные блюда · "+draftDishes.size+"  ›"){tab=1;render()})
-        }
-        val input=EditText(this).apply {
-            setText(promptDraft);textSize=18f;hint="Например: что приготовить, чем заменить продукт, как сэкономить?"
-            minLines=3;maxLines=6;gravity=Gravity.TOP
-            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            setPadding(dp(12),dp(12),dp(12),dp(12));background=rounded(bg,12)
-            addTextChangedListener(object:android.text.TextWatcher{
-                override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-                override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){promptDraft=s?.toString().orEmpty()}
-                override fun afterTextChanged(s:android.text.Editable?){}
-            })
-        }
-        hero.addView(input,LinearLayout.LayoutParams(-1,-2))
-        val shortcuts=horizontal()
-        shortcuts.addView(link("Голосовой ввод"){voice()},LinearLayout.LayoutParams(0,-2,1f))
-        shortcuts.addView(link("Вставить список"){importDialog("")},LinearLayout.LayoutParams(0,-2,1f))
-        hero.addView(shortcuts)
-        val params=horizontal()
-        val details=label("$days дн.  ·  $portions порц.  ·  "+compactBudget()+(calorieTarget?.let{" · $it ккал" }?:""),16f,gray,true)
-        params.addView(details,LinearLayout.LayoutParams(0,-2,1f))
-        params.addView(link("Изменить"){planSettings()})
-        hero.addView(params)
-        addButton(hero,"Меню семьи на неделю"){
-            if(!assistantBusy){
-                if(promptDraft.isNotBlank())toast("Сначала отправь или очисти текущий запрос")
-                else if(!family.sharing()||family.read().isEmpty())familyDialog()
-                else {promptDraft="Составь меню на 7 дней для всей семьи: завтрак, обед и ужин, индивидуальные порции, КБЖУ взрослых, учти запасы и бюджет. Подготовь общую корзину покупок.";if(chatConnection.connected())askAssistant() else openChatGptSettings()}
+        val connected=chatConnection.connected()
+        fun submit(){
+            if(!connected)openChatGptSettings() else {
+                if(promptDraft.isBlank()){entry.requestFocus();return}
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(entry.windowToken,0)
+                askAssistant()
             }
         }
-        if(familyWeek.read().isNotEmpty())hero.addView(link("Сохранённое меню на неделю  ›"){showFamilyWeek(familyWeek.read(),false){}})
-        hero.addView(link("Моя семья · "+family.read().size+" чел.  ›"){if(!assistantBusy)familyDialog()})
-        addButton(hero,"Рекомендации для семьи на сегодня"){
-            if(!assistantBusy){
-                if(promptDraft.isNotBlank()) toast("Сначала отправь или очисти текущий запрос")
-                else if(!family.sharing() || family.read().isEmpty()) familyDialog()
-                else { promptDraft="Предложи блюда и продукты на сегодня для всей семьи. Учти возраст, активность, вкусы, ограничения, бюджет и домашние запасы. Объясни выбор и порции."; if(chatConnection.connected())askAssistant() else openChatGptSettings() }
+        val send=button(if(connected)"↑" else "Вход",true){submit()}.apply{
+            textSize=if(connected)23f else 13f
+            contentDescription=if(connected)"Отправить сообщение" else "Подключить ChatGPT"
+            minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
+            isEnabled=!assistantBusy&&(!connected||promptDraft.isNotBlank());alpha=if(isEnabled)1f else .45f
+        }
+        entry.addTextChangedListener(object:android.text.TextWatcher{
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){
+                promptDraft=s?.toString().orEmpty();send.isEnabled=!assistantBusy&&(!connected||promptDraft.isNotBlank())
+                send.alpha=if(send.isEnabled)1f else .45f
             }
-        }
-        val connected = chatConnection.connected()
-        addButton(hero, if (assistantBusy) "ChatGPT думает…" else if (connected) "Спросить ChatGPT" else "Подключить ChatGPT", true) {
-            if (!assistantBusy) { if (chatConnection.connected()) askAssistant() else openChatGptSettings() }
-        }
-        val tools = horizontal()
-        if (assistantHistory.isNotEmpty() || draftDishes.isNotEmpty()) {
-            tools.addView(link("Новый диалог") { if (!assistantBusy) { assistantHistory.clear(); memory.clearHistory(); draftDishes = emptyList(); render() } }, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        tools.addView(link("Настроить предпочтения") { if (!assistantBusy) memoryDialog() }.apply { textSize = 14f }, LinearLayout.LayoutParams(0, -2, 1f))
-        hero.addView(tools)
-        addButton(hero,"Локальный подбор (без ChatGPT)") {
-            try {
-                val parsed=parseRequest(promptDraft,days,portions.coerceAtMost(20),budget)
-                val req=if(parsed.kcalTarget==null)parsed.copy(kcalTarget=calorieTarget)else parsed
-                planFromCatalog(req)
+            override fun afterTextChanged(s:android.text.Editable?){}
+        })
+        row.addView(entry,LinearLayout.LayoutParams(0,-2,1f))
+        row.addView(send,LinearLayout.LayoutParams(dp(52),dp(48)).apply{marginStart=dp(8)})
+        panel.addView(row)
+        return panel
+    }
+
+    private fun chatExample(prompt:String){
+        if(assistantBusy)return
+        promptDraft=prompt;chatError=null
+        if(chatConnection.connected())askAssistant()else{render();openChatGptSettings()}
+    }
+    private fun familyChat(weekly:Boolean){
+        if(assistantBusy)return
+        if(!family.sharing()||family.read().isEmpty()){familyDialog();return}
+        chatExample(if(weekly)"Составь меню на 7 дней для семьи и подготовь список покупок с учётом запасов, порций, КБЖУ взрослых и бюджета."
+            else "Предложи блюда и продукты на сегодня для семьи. Учти вкусы, ограничения, порции, бюджет и домашние запасы.")
+    }
+    private fun chatActions():Array<Pair<String,()->Unit>> = arrayOf(
+        "Новый диалог" to {
+            if(!assistantBusy)AlertDialog.Builder(this).setTitle("Начать новый диалог?")
+                .setMessage("Текущая переписка очистится. Корзина и сохранённые рецепты останутся.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Новый диалог"){_,_->
+                    assistantHistory.clear();memory.clearHistory();draftDishes=emptyList()
+                    chatBasket=null;chatError=null;promptDraft="";render()
+                }.show()
+        },
+        "Голосовой ввод" to {if(!assistantBusy)voice()},
+        "Вставить список" to {importDialog("")},
+        "Меню семьи на неделю" to {familyChat(true)},
+        "Рекомендации семье на сегодня" to {familyChat(false)},
+        "Моя семья" to {if(!assistantBusy)familyDialog()},
+        "Бюджет и порции" to {planSettings()},
+        "Предпочтения" to {if(!assistantBusy)memoryDialog()},
+        "Локальный подбор без ChatGPT" to {
+            if(!assistantBusy)try{
+                val req=parseRequest(promptDraft,days,portions.coerceAtMost(20),budget)
+                planFromCatalog(if(req.kcalTarget==null)req.copy(kcalTarget=calorieTarget)else req)
             }catch(e:Exception){toast(e.message?:"Проверь запрос")}
+        },
+        "Настройки приложения" to {appSettings()}
+    )
+
+    private fun homeScreen(){
+        if(assistantHistory.isEmpty()&&sentPrompt==null){
+            val welcome=card(body)
+            welcome.background=rounded(Color.rgb(226,240,225),24)
+            welcome.addView(label("ПЯТЁРОЧКА  •  ПОМОЩНИК",12f,green,true))
+            gap(welcome,6)
+            welcome.addView(label("Что сегодня\nприготовим?",31f,ink,true))
+            welcome.addView(label("Опиши блюдо или задай бюджет. Помогу подобрать продукты и собрать список покупок.",16f,ink))
+            gap(body,7)
+            body.addView(label("Можно начать так",16f,gray,true))
+            addButton(body,"Омлет на троих"){chatExample("Подбери продукты для омлета с помидорами на троих в текущем бюджете. Предложи корзину и укажи, какие цены неизвестны.")}
+            addButton(body,"Ужин на двоих за 30 минут"){chatExample("Предложи простой ужин на двоих за 30 минут и продукты для него.")}
+            addButton(body,"Меню для семьи"){familyChat(true)}
+            gap(body,10)
+            body.addView(label("Запрос и нужные данные корзины и каталога передаются OpenAI.",13f,gray))
         }
-        hero.addView(label("Меню из доступных продуктов с учётом бюджета и КБЖУ. Цель калорийности необязательна.",14f,gray))
-        val shop=card(body)
-        shop.addView(label("Пятёрочка",19f,ink,true))
-        shop.addView(label(catalogLabel(),15f,gray))
-        val shopActions=horizontal()
-        shopActions.addView(link("Обновить цены"){syncCatalog()},LinearLayout.LayoutParams(0,-2,1f))
-        shopActions.addView(link("Выгодные товары"){discountReport()},LinearLayout.LayoutParams(0,-2,1f))
-        shop.addView(shopActions)
-        if(items.isNotEmpty()) {
-            val c=card(body);c.addView(label("Текущий список · ${items.size} поз.",18f,ink,true))
-            val s=summarize(items,budget,delivery)
-            c.addView(label(if(s.complete)rub(s.totalKnown) else "Цены ещё не проверены",15f,gray))
-            c.addView(link("Открыть корзину  ›"){tab=0;render()})
+        assistantHistory.takeLast(16).let{history->
+            history.forEachIndexed{index,m->showChatMessage(body,m,index==history.lastIndex&&sentPrompt==null)}
+        }
+        sentPrompt?.let{
+            showChatMessage(body,AssistantMessage("user",it),true)
+            val working=horizontal()
+            working.addView(ProgressBar(this).apply{isIndeterminate=true},LinearLayout.LayoutParams(dp(22),dp(22)).apply{marginEnd=dp(10)})
+            working.addView(label("Собираю ответ…",15f,gray))
+            body.addView(working)
+        }
+        chatError?.let{failure->
+            val warning=card(body)
+            warning.background=rounded(Color.rgb(251,235,215),18)
+            warning.addView(label("Ответ не получен",17f,ink,true))
+            warning.addView(label(failure,15f,gray))
+            if(promptDraft.isNotBlank()&&chatConnection.connected())addButton(warning,"Повторить запрос"){askAssistant()}
+        }
+        if(!assistantBusy){
+            chatBasket?.let{basket->
+                val proposal=basket.proposal
+                val summary=summarize(proposal.items,basket.limit,basket.shipping)
+                val block=card(body)
+                block.addView(label("Предложение для корзины",19f,ink,true))
+                block.addView(label(rub(summary.totalKnown),25f,green,true))
+                val status=when{
+                    summary.over->"Известные расходы выше бюджета."
+                    !summary.complete->"Без цены: ${summary.unknown}. Это известный минимум."
+                    else->"Предварительный итог с доставкой."
+                }
+                block.addView(label(status+" Бюджет: "+rub(basket.limit),14f,gray))
+                addButton(block,"Посмотреть и выбрать",true){showAssistantProposal(proposal,basket.previous,basket.limit,basket.shipping)}
+            }
+            if(draftDishes.isNotEmpty())body.addView(link("Рецепты из ответа · "+draftDishes.size+"  ›"){tab=1;render()})
         }
     }
+
     private fun askAssistant(){
         if(assistantBusy)return
         val prompt=promptDraft.trim()
@@ -331,7 +430,7 @@ class MainActivity : Activity() {
         val previous=items.toList();val limit=budget;val shipping=delivery
         val familyContext=family.sharedContext()
         val memberIds=if(family.sharing())family.read().map{it.id} else emptyList()
-        assistantBusy=true;render()
+        assistantBusy=true;sentPrompt=prompt;chatError=null;chatBasket=null;render()
         Thread{
             try{
                 val engine=BasketAssistant(connection,LocalCatalog(this).read(),previous,limit,shipping,nutritionCache::get,preferences,targetDays,people,target,familyContext,memberIds,catalogDetails::read)
@@ -342,9 +441,10 @@ class MainActivity : Activity() {
                         rememberMessage(AssistantMessage("user",prompt));rememberMessage(AssistantMessage("assistant",answer.text,answer.groups))
                         if(answer.dishes.isNotEmpty())draftDishes=answer.dishes
                         if (promptDraft.trim() == prompt) promptDraft = ""
-                        assistantBusy=false;render()
-                        val showBasket={answer.proposal?.let{showAssistantProposal(it,previous,limit,shipping)};Unit}
-                        val showPlan={if(week!=null && family.sharing() && family.read().map{it.id}==memberIds)showFamilyWeek(week,true,showBasket) else showBasket()}
+                        assistantBusy=false;sentPrompt=null
+                        chatBasket=answer.proposal?.let{ChatBasket(it,previous,limit,shipping)}
+                        render()
+                        val showPlan={if(week!=null && family.sharing() && family.read().map{it.id}==memberIds)showFamilyWeek(week,true){}}
                         if(answer.preferenceProposal!=null&&answer.preferenceProposal!=preferences){
                             val proposed=answer.preferenceProposal
                             AlertDialog.Builder(this).setTitle("Обновить память предпочтений?")
@@ -356,17 +456,9 @@ class MainActivity : Activity() {
                     }
                 }
             }catch(e:Exception){runOnUiThread{if(!isFinishing&&!isDestroyed){
-                assistantBusy=false
+                assistantBusy=false;sentPrompt=null
+                chatError=chatGptFailureMessage(e)?:"Проверь подключение и лимиты ChatGPT."
                 render()
-                AlertDialog.Builder(this).setTitle("Ответ ChatGPT не получен")
-                    .setMessage(chatGptFailureMessage(e) ?: "Проверь подключение и лимиты ChatGPT.")
-                    .setNegativeButton("Закрыть", null)
-                    .apply {
-                        if (promptDraft.trim() == prompt && connection.connected() &&
-                            generateSequence<Throwable>(e) { it.cause }.any { it is java.net.UnknownHostException }) {
-                            setPositiveButton("Повторить") { _, _ -> askAssistant() }
-                        }
-                    }.show()
             }}}
         }.start()
     }
@@ -380,17 +472,17 @@ class MainActivity : Activity() {
         val warning=if(s.over)"\nПревышен текущий бюджет." else if(!s.complete)"\nБюджет не подтверждён." else ""
         AlertDialog.Builder(this).setTitle("Предложение ChatGPT")
             .setMessage(summary+warning+"\nБюджет: "+rub(limit)+"\nЦены предварительные."+catalogHint+"\n\n"+rows+"\n\nЗаменить текущий список? Заказ не оформляется.")
-            .setNegativeButton("Отклонить"){_,_->rememberMessage(AssistantMessage("assistant","Приложение: пользователь отклонил предложение, корзина не изменена."));render()}
+            .setNegativeButton("Отклонить"){_,_->chatBasket=null;rememberMessage(AssistantMessage("assistant","Приложение: пользователь отклонил предложение, корзина не изменена."));render()}
             .setPositiveButton("Применить"){_,_->
                 if(items!=previous||budget!=limit||delivery!=shipping){toast("Условия изменились. Повтори запрос.")}
                 else if(proposal.catalogUpdated?.let{System.currentTimeMillis()-it !in 0L..21_600_000L}==true){toast("Цены устарели. Повтори запрос.")}
-                else{items=proposed;currentPlan=null;rememberMessage(AssistantMessage("assistant","Приложение: пользователь подтвердил замену корзины."));tab=0;update()}
+                else{chatBasket=null;items=proposed;currentPlan=null;rememberMessage(AssistantMessage("assistant","Приложение: пользователь подтвердил замену корзины."));tab=0;update()}
             }.apply{
                 if(s.unknown>0&&proposed.any{it.need>0&&!it.checked})setNeutralButton("Применить и найти цены"){_,_->
                     if(items!=previous||budget!=limit||delivery!=shipping){toast("Условия изменились. Повтори запрос.")}
                     else if(proposal.catalogUpdated?.let{System.currentTimeMillis()-it !in 0L..21_600_000L}==true){toast("Цены устарели. Повтори запрос.")}
                     else{
-                        items=proposed;currentPlan=null
+                        chatBasket=null;items=proposed;currentPlan=null
                         rememberMessage(AssistantMessage("assistant","Приложение: пользователь подтвердил замену корзины и подбор цен."))
                         tab=0;update();batchQuote()
                     }
@@ -426,7 +518,7 @@ class MainActivity : Activity() {
         val share=CheckBox(this).apply{ text="Учитывать семейные данные в ChatGPT";isChecked=family.sharing()
             setOnCheckedChangeListener{_,checked->
                 family.setSharing(checked)
-                if(!checked){assistantHistory.clear();memory.clearHistory();draftDishes=emptyList();toast("Передача отключена. Локальный диалог очищен.");render()}
+                if(!checked){assistantHistory.clear();memory.clearHistory();draftDishes=emptyList();chatBasket=null;chatError=null;toast("Передача отключена. Локальный диалог очищен.");render()}
             } }
         panel.addView(share)
         panel.addView(CheckBox(this).apply{
@@ -500,7 +592,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Память SmartBasket").setView(panel).setNegativeButton("Отмена",null)
             .setNeutralButton("Очистить всё"){_,_->AlertDialog.Builder(this).setTitle("Удалить локальную память и историю?")
                 .setMessage("Корзина и каталог сохранятся. Это не удаляет данные из аккаунта ChatGPT.")
-                .setNegativeButton("Нет",null).setPositiveButton("Удалить"){_,_->memory.clearAll();assistantHistory.clear();render()}.show()}
+                .setNegativeButton("Нет",null).setPositiveButton("Удалить"){_,_->memory.clearAll();assistantHistory.clear();chatBasket=null;chatError=null;render()}.show()}
             .setPositiveButton("Сохранить"){_,_->memory.savePreferences(edit.text.toString());render()}.show()
     }
     private fun appSettings(){

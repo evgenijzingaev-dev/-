@@ -180,64 +180,112 @@ class BatchQuoteActivity:Activity(){
         val limit=intent.getLongExtra("budget",0)
         val delivery=intent.getLongExtra("delivery",0)
         val other=intent.getLongExtra("other",0)
-        val wrap=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(8),dp(16),dp(12))}
-        val summary=TextView(this).apply{textSize=16f}
-        wrap.addView(summary)
+        val canvas=Color.rgb(246,245,238)
+        val ink=Color.rgb(27,40,34)
+        val green=Color.rgb(25,104,72)
+        val muted=Color.rgb(83,101,91)
+        val highlight=Color.rgb(226,240,225)
+        fun rounded(color:Int,radius:Int=18)=android.graphics.drawable.GradientDrawable().apply{
+            setColor(color);cornerRadius=dp(radius).toFloat()
+        }
+        fun column()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        fun line(value:String,size:Float,color:Int=ink,bold:Boolean=false)=TextView(this).apply{
+            text=value;textSize=size;setTextColor(color);setPadding(0,dp(2),0,dp(2))
+            if(bold)setTypeface(null,android.graphics.Typeface.BOLD)
+        }
+        val root=column().apply{setBackgroundColor(canvas)}
+        val top=column().apply{setBackgroundColor(Color.WHITE);setPadding(dp(18),dp(10),dp(18),dp(12))}
+        val titleRow=LinearLayout(this).apply{gravity=android.view.Gravity.CENTER_VERTICAL}
+        titleRow.addView(line("Подбор товаров",22f,ink,true),LinearLayout.LayoutParams(0,-2,1f))
+        titleRow.addView(Button(this).apply{text="Закрыть";isAllCaps=false;setOnClickListener{finish()}})
+        top.addView(titleRow)
+        val coverage=line("",14f,muted)
+        top.addView(coverage)
+        root.addView(top)
+        val wrap=column().apply{setPadding(dp(16),dp(10),dp(16),dp(14))}
+        val sc=ScrollView(this).apply{addView(wrap);isVerticalScrollBarEnabled=false}
+        root.addView(sc,LinearLayout.LayoutParams(-1,0,1f))
+        val footer=column().apply{setBackgroundColor(Color.WHITE);setPadding(dp(18),dp(10),dp(18),dp(12))}
+        val totalView=line("",24f,green,true)
+        val summary=line("",14f,muted)
+        footer.addView(totalView);footer.addView(summary)
+        root.addView(footer)
         fun updateTotal(){
             val count=selected.count{it!=null}
             val total=quotes.indices.sumOf{i->selected[i]?.offer?.total(quotes[i].need.amount)?:0L}+delivery+other
-            status.text="Результат подбора: $count/${quotes.size}"
-            val budgetStatus=when{
+            coverage.text="Пятёрочка  ·  Найдено $count из ${quotes.size}"
+            totalView.text=(if(count==quotes.size)"Итого  " else "Известный минимум  ")+rub(total)
+            val state=when{
                 total>limit->"Известные расходы выше бюджета."
                 count<quotes.size->"Бюджет не подтверждён: часть цен неизвестна."
-                else->"По показанным ценам укладывается. Сверь итог и наличие в магазине."
+                else->"По показанным ценам укладывается. Сверь цену и наличие в магазине."
             }
-            summary.text="Известные расходы с доставкой: "+rub(total)+"\nБюджет: "+rub(limit)+"\n"+budgetStatus+
-                "\nСравниваем только первую выдачу. Товары в магазине не добавляются."
+            summary.text="Бюджет "+rub(limit)+" · доставка "+rub(delivery)+"\n"+state
         }
+        wrap.addView(line("Выбери упаковку для каждого ингредиента. Сравниваем только первые результаты витрины.",14f,muted))
         for((i,q) in quotes.withIndex()){
-            wrap.addView(TextView(this).apply{text=q.need.name+" · "+q.need.amount+" "+q.need.unit;textSize=18f;setPadding(0,dp(14),0,dp(4))})
+            wrap.addView(line(q.need.name+" · "+q.need.amount+" "+q.need.unit,18f,ink,true).apply{setPadding(0,dp(14),0,dp(5))})
             if(q.offers.isEmpty()){
-                wrap.addView(TextView(this).apply{text=q.missing})
+                wrap.addView(line(q.missing.replaceFirstChar{it.uppercase()},15f,muted))
                 continue
             }
-            val selectedViews=mutableListOf<RadioButton>()
+            val cards=mutableListOf<Pair<LinearLayout,RadioButton>>()
             for((rank,option) in q.offers.withIndex()){
-                val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=android.view.Gravity.CENTER_VERTICAL}
+                val row=LinearLayout(this).apply{
+                    gravity=android.view.Gravity.CENTER_VERTICAL
+                    background=rounded(if(rank==0)highlight else Color.WHITE)
+                    setPadding(dp(11),dp(11),dp(8),dp(11))
+                }
+                val photo=FrameLayout(this).apply{background=rounded(canvas,12)}
+                photo.addView(line("Нет фото",11f,muted).apply{gravity=android.view.Gravity.CENTER},FrameLayout.LayoutParams(-1,-1))
                 if(option.image.isNotBlank()){
-                    val image=ImageView(this).apply{scaleType=ImageView.ScaleType.CENTER_INSIDE;contentDescription="Фото товара"}
-                    row.addView(image,LinearLayout.LayoutParams(dp(62),dp(62)))
-                    loadCatalogThumbnail(image,option.image)
+                    val image=ImageView(this).apply{scaleType=ImageView.ScaleType.FIT_CENTER;contentDescription="Фото товара"}
+                    photo.addView(image,FrameLayout.LayoutParams(-1,-1));loadCatalogThumbnail(image,option.image)
                 }
+                row.addView(photo,LinearLayout.LayoutParams(dp(70),dp(76)).apply{marginEnd=dp(10)})
                 val offer=option.offer
-                val info=RadioButton(this).apply{
-                    text=offer.description+"\n"+offer.packages(q.need.amount)+" уп. = "+rub(offer.total(q.need.amount))+
-                        if(rank==0)"\nДешевле остальных найденных вариантов" else "\nДругой вариант упаковки"
-                    isChecked=rank==0
+                val details=column()
+                details.addView(line(offer.description,15f,ink,true))
+                details.addView(line(offer.packages(q.need.amount).toString()+" уп. · "+offer.pack+" "+q.need.unit+"/уп.",13f,muted))
+                details.addView(line(rub(offer.total(q.need.amount)),18f,green,true))
+                if(rank==0&&q.offers.size>1)details.addView(line("Самый недорогой из найденных",12f,muted))
+                row.addView(details,LinearLayout.LayoutParams(0,-2,1f))
+                val button=RadioButton(this).apply{
+                    isChecked=rank==0;contentDescription="Выбрать "+offer.description
+                    buttonTintList=android.content.res.ColorStateList.valueOf(green)
                 }
-                selectedViews.add(info)
-                info.setOnClickListener{
+                cards.add(row to button)
+                fun select(){
                     selected[i]=option
-                    selectedViews.forEach{it.isChecked=it===info}
+                    cards.forEach{(card,check)->
+                        check.isChecked=check===button
+                        card.background=rounded(if(check.isChecked)highlight else Color.WHITE)
+                    }
                     updateTotal()
                 }
-                row.addView(info,LinearLayout.LayoutParams(0,-2,1f));wrap.addView(row)
+                button.setOnClickListener{select()};row.setOnClickListener{select()}
+                row.addView(button,LinearLayout.LayoutParams(dp(44),dp(48)))
+                wrap.addView(row,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
             }
         }
+        if(selected.any{it!=null})footer.addView(Button(this).apply{
+            text="Сохранить в мою корзину";textSize=16f;isAllCaps=false;setTextColor(Color.WHITE)
+            minHeight=dp(50);background=rounded(green,15)
+            setOnClickListener{
+                val a=JSONArray()
+                quotes.forEachIndexed{i,q->
+                    val f=selected[i]
+                    a.put(JSONObject().put("key",q.need.key).put("pack",f?.offer?.pack?:0L).put("price",f?.offer?.price?:-1L)
+                        .put("url",f?.url.orEmpty()).put("title",f?.offer?.description.orEmpty()))
+                }
+                setResult(RESULT_OK,Intent().putExtra("quotes",a.toString()));finish()
+            }
+        },LinearLayout.LayoutParams(-1,dp(50)).apply{topMargin=dp(8)})
         updateTotal()
-        val d=AlertDialog.Builder(this).setTitle("Товары из Пятёрочки")
-            .setView(ScrollView(this).apply{addView(wrap)})
-            .setNegativeButton("Закрыть"){_,_->finish()}
-        if(selected.any{it!=null})d.setPositiveButton("Сохранить товары"){_,_->
-            val a=JSONArray()
-            quotes.forEachIndexed{i,q->
-                val f=selected[i]
-                a.put(JSONObject().put("key",q.need.key).put("pack",f?.offer?.pack?:0L).put("price",f?.offer?.price?:-1L)
-                    .put("url",f?.url.orEmpty()).put("title",f?.offer?.description.orEmpty()))
-            }
-            setResult(RESULT_OK,Intent().putExtra("quotes",a.toString()));finish()
-        }
-        d.show()
+        web.stopLoading()
+        val oldRoot=web.parent as? LinearLayout
+        oldRoot?.removeView(web)
+        setContentView(root)
     }
     private val pageGate="""
         (function(){
